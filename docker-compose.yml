@@ -1,0 +1,231 @@
+version: '3.8'
+
+services:
+  # PostgreSQL 16 with optimizations for high connection count
+  postgres:
+    image: postgres:16-alpine
+    container_name: postgres-multitenant
+    environment:
+      POSTGRES_DB: production
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme123}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./config/postgresql.conf:/etc/postgresql/postgresql.conf
+      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/01-init.sql
+      - ./scripts/create-tenants.sql:/docker-entrypoint-initdb.d/02-tenants.sql
+    command: postgres -c config_file=/etc/postgresql/postgresql.conf
+    ports:
+      - "5432:5432"
+    networks:
+      - pgbouncer_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 8G
+        reservations:
+          memory: 4G
+
+  # PgBouncer connection pooler
+  pgbouncer:
+    image: pgbouncer/pgbouncer:latest
+    container_name: pgbouncer-pooler
+    environment:
+      DATABASES_HOST: postgres
+      DATABASES_PORT: 5432
+      DATABASES_USER: postgres
+      DATABASES_PASSWORD: ${POSTGRES_PASSWORD:-changeme123}
+      DATABASES_DBNAME: production
+      PGBOUNCER_POOL_MODE: transaction
+      PGBOUNCER_MAX_CLIENT_CONN: 10000
+      PGBOUNCER_DEFAULT_POOL_SIZE: 25
+      PGBOUNCER_MAX_DB_CONNECTIONS: 100
+      PGBOUNCER_RESERVE_POOL_SIZE: 10
+      PGBOUNCER_QUERY_TIMEOUT: 120
+      PGBOUNCER_SERVER_LIFETIME: 3600
+      PGBOUNCER_SERVER_IDLE_TIMEOUT: 600
+    volumes:
+      - ./config/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini
+      - ./config/userlist.txt:/etc/pgbouncer/userlist.txt
+      - pgbouncer_logs:/var/log/pgbouncer
+    ports:
+      - "6432:6432"
+    networks:
+      - pgbouncer_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "psql -h localhost -p 6432 -U postgres -c 'SELECT 1' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+        reservations:
+          memory: 512M
+
+  # Prometheus for metrics collection
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: prometheus-monitoring
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+      - ./monitoring/prometheus/rules.yml:/etc/prometheus/rules.yml
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=30d'
+      - '--web.console.libraries=/usr/share/prometheus/console_libraries'
+      - '--web.console.templates=/usr/share/prometheus/consoles'
+    ports:
+      - "9090:9090"
+    networks:
+      - pgbouncer_net
+    depends_on:
+      - postgres_exporter
+      - pgbouncer_exporter
+
+  # PostgreSQL exporter for Prometheus
+  postgres_exporter:
+    image: prometheuscommunity/postgres-exporter:latest
+    container_name: postgres-exporter
+    environment:
+      DATA_SOURCE_NAME: "postgresql://postgres:${POSTGRES_PASSWORD:-changeme123}@postgres:5432/production?sslmode=disable"
+      PG_EXPORTER_EXTEND_QUERY_PATH: /etc/postgres_exporter/queries.yaml
+    volumes:
+      - ./monitoring/postgres_exporter/queries.yaml:/etc/postgres_exporter/queries.yaml
+    ports:
+      - "9187:9187"
+    networks:
+      - pgbouncer_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # PgBouncer exporter for Prometheus
+  pgbouncer_exporter:
+    image: prometheuscommunity/pgbouncer-exporter:latest
+    container_name: pgbouncer-exporter
+    environment:
+      PGBOUNCER_EXPORTER_HOST: pgbouncer
+      PGBOUNCER_EXPORTER_PORT: 6432
+      PGBOUNCER_EXPORTER_DATABASE: pgbouncer
+      PGBOUNCER_EXPORTER_USER: postgres
+      PGBOUNCER_EXPORTER_PASSWORD: ${POSTGRES_PASSWORD:-changeme123}
+    ports:
+      - "9127:9127"
+    networks:
+      - pgbouncer_net
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+
+  # Grafana for visualization
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana-dashboard
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      GF_INSTALL_PLUGINS: grafana-piechart-panel
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    networks:
+      - pgbouncer_net
+    depends_on:
+      - prometheus
+
+  # Load testing service
+  loadtest:
+    build:
+      context: ./tests
+      dockerfile: Dockerfile
+    container_name: loadtest-runner
+    environment:
+      PGHOST: pgbouncer
+      PGPORT: 6432
+      PGDATABASE: production
+      PGUSER: postgres
+      PGPASSWORD: ${POSTGRES_PASSWORD:-changeme123}
+    volumes:
+      - ./tests:/tests
+      - ./tests/results:/results
+    networks:
+      - pgbouncer_net
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+    profiles:
+      - testing
+
+  # Application example (Node.js)
+  app_nodejs:
+    build:
+      context: ./middleware/nodejs
+      dockerfile: Dockerfile
+    container_name: app-nodejs
+    environment:
+      PGHOST: pgbouncer
+      PGPORT: 6432
+      PGDATABASE: production
+      PGUSER: postgres
+      PGPASSWORD: ${POSTGRES_PASSWORD:-changeme123}
+      PORT: 3001
+    ports:
+      - "3001:3001"
+    networks:
+      - pgbouncer_net
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+    profiles:
+      - apps
+
+  # Application example (Python FastAPI)
+  app_python:
+    build:
+      context: ./middleware/python
+      dockerfile: Dockerfile
+    container_name: app-python
+    environment:
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:-changeme123}@pgbouncer:6432/production
+      PORT: 8000
+    ports:
+      - "8000:8000"
+    networks:
+      - pgbouncer_net
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+    profiles:
+      - apps
+
+networks:
+  pgbouncer_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+
+volumes:
+  postgres_data:
+    driver: local
+  pgbouncer_logs:
+    driver: local
+  prometheus_data:
+    driver: local
+  grafana_data:
+    driver: local
